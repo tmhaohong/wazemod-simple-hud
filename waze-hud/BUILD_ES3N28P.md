@@ -36,6 +36,11 @@ Use the current USB serial port if it changes. The application BIN alone
 belongs at offset 0x20000; `idf.py flash` handles all image offsets.
 Production BLE firmware is the default; mock mode is disabled.
 
+Vgate support requires both NimBLE roles and two concurrent connections. New
+builds get these settings from `sdkconfig.defaults`. If reusing a generated
+sdkconfig with one connection, set `CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2`.
+The Geely EX2 profile reads speed and battery charge from BMS UDS responses.
+
 IDF 6.1 migration: cJSON is now a managed dependency; the original i80
 driver also uses the current RGB element order and GPIO enum APIs.
 

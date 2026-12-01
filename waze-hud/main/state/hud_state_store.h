@@ -3,7 +3,7 @@
 #include "state/hud_state.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include <atomic>
+#include "freertos/semphr.h"
 
 namespace waze_hud {
 
@@ -13,15 +13,18 @@ public:
 
     bool init();
     void publish(HudState state);
+    void publishVehicle(const VehicleTelemetry &vehicle);
     HudState snapshot() const;
     bool receive(HudState &state, TickType_t timeout) const;
     void refresh();
 
 private:
     HudStateStore() = default;
-    QueueHandle_t latest_{nullptr};
+    void notify();
+
+    SemaphoreHandle_t mutex_{nullptr};
     QueueHandle_t updates_{nullptr};
-    std::atomic<uint32_t> generation_{0};
+    HudState latest_{};
 };
 
 }  // namespace waze_hud

@@ -234,7 +234,8 @@ def pack_nibbles(values: list[int]) -> bytes:
     return bytes(result)
 
 
-def build_font(path: Path, size: int, codepoints: list[int]) -> tuple[list[Glyph], bytes, int]:
+def build_font(path: Path, size: int, codepoints: list[int],
+               width_scale: float = 1.0) -> tuple[list[Glyph], bytes, int]:
     font = ImageFont.truetype(str(path), size)
     bounds = [font.getbbox(chr(cp), anchor="la") for cp in codepoints]
     global_top = min(box[1] for box in bounds)
@@ -250,6 +251,9 @@ def build_font(path: Path, size: int, codepoints: list[int]) -> tuple[list[Glyph
             image = Image.new("L", (width, height), 0)
             draw = ImageDraw.Draw(image)
             draw.text((-left, -top), chr(codepoint), font=font, fill=255, anchor="la")
+            if width_scale != 1.0:
+                width = max(1, round(width * width_scale))
+                image = image.resize((width, height), Image.Resampling.LANCZOS)
             bitmap.extend(pack_nibbles(list(image.get_flattened_data())))
         glyphs.append(
             Glyph(
@@ -257,16 +261,17 @@ def build_font(path: Path, size: int, codepoints: list[int]) -> tuple[list[Glyph
                 offset=offset,
                 width=width,
                 height=height,
-                x_offset=left,
+                x_offset=round(left * width_scale),
                 y_offset=top - global_top,
-                advance=max(1, round(font.getlength(chr(codepoint)))),
+                advance=max(1, round(font.getlength(chr(codepoint)) * width_scale)),
             )
         )
     return glyphs, bytes(bitmap), line_height
 
 
-def emit_font(name: str, source: Path, size: int, cps: list[int]) -> tuple[str, str]:
-    glyphs, bitmap, line_height = build_font(source, size, cps)
+def emit_font(name: str, source: Path, size: int, cps: list[int],
+              width_scale: float = 1.0) -> tuple[str, str]:
+    glyphs, bitmap, line_height = build_font(source, size, cps, width_scale)
     glyph_rows = []
     for glyph in glyphs:
         glyph_rows.append(
@@ -326,6 +331,11 @@ def font_specs():
         ("NumberMedium", fonts / "BarlowCondensed-Bold.ttf", 26, NUMBER_CODEPOINTS),
         ("NumberLarge", fonts / "BarlowCondensed-Bold.ttf", 62, NUMBER_CODEPOINTS),
         ("CurrentSpeed", fonts / "BarlowCondensed-Regular.ttf", 60, NUMBER_CODEPOINTS),
+        # Fit three digits in the speed column at 150% font size.
+        ("DualConnectionSpeed", fonts / "BarlowCondensed-Bold.ttf", 90, NUMBER_CODEPOINTS, 0.69),
+        ("VehicleBatteryPercent", fonts / "BarlowCondensed-SemiBold.ttf", 16,
+         [ord(c) for c in "%0123456789"]),
+        ("VehicleSpeed", fonts / "BarlowCondensed-SemiBold.ttf", 112, NUMBER_CODEPOINTS),
         ("StreetName", fonts / "BarlowCondensed-SemiBold.ttf", 26, TEXT_CODEPOINTS),
         ("NavigationText", fonts / "BarlowCondensed-SemiBold.ttf", 15, TEXT_CODEPOINTS),
         ("WarningDistance", fonts / "BarlowCondensed-SemiBold.ttf", 14, TEXT_CODEPOINTS),
@@ -356,7 +366,7 @@ def main() -> None:
     for filename in TRAFFIC_JAM_ASSETS.values():
         if not (SOURCE / filename).is_file():
             missing.append(filename)
-    for _, path, _, _ in font_specs():
+    for _, path, *_ in font_specs():
         if not path.is_file():
             missing.append(str(path))
     if not (SOURCE / "App" / "boot_icon.png").is_file():
@@ -429,8 +439,8 @@ def main() -> None:
         + "sizeof(kSpeedLimitAssets) / sizeof(kSpeedLimitAssets[0]);\n"
     )
 
-    for name, path, size, codepoints in font_specs():
-        declaration, body = emit_font(name, path, size, codepoints)
+    for spec in font_specs():
+        declaration, body = emit_font(*spec)
         declarations.append(declaration)
         bodies.append(body)
 

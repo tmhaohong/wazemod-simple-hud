@@ -1,4 +1,5 @@
 #include "bluetooth/ble_transport.h"
+#include "bluetooth/vgate_client.h"
 
 #include "esp_check.h"
 #include "esp_log.h"
@@ -37,13 +38,15 @@ std::atomic<bool> notifications{false};
 uint16_t rxValueHandle = 0;
 uint8_t ownAddressType = 0;
 ble_gap_adv_params advertisingParameters{};
+ble_npl_callout advertisingRetry{};
 
 bool enqueueControl(BleEventKind kind) {
     BleEvent event{}; event.kind = kind;
     return eventQueue && xQueueSend(eventQueue, &event, 0) == pdTRUE;
 }
 
-int accessCallback(uint16_t, uint16_t, ble_gatt_access_ctxt *context, void *) {
+int accessCallback(uint16_t handle, uint16_t, ble_gatt_access_ctxt *context, void *) {
+    if (handle != connection.load()) return BLE_ATT_ERR_UNLIKELY;
     if (context->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         const uint16_t length = OS_MBUF_PKTLEN(context->om);
         if (length == 0 || length > HLP_MAX_FRAME) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -75,6 +78,12 @@ const ble_gatt_svc_def services[] = {
 
 int startAdvertising();
 
+void advertise(ble_npl_event * = nullptr) {
+    if (connection.load() != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) return;
+    if (startAdvertising() != 0)
+        ble_npl_callout_reset(&advertisingRetry, ble_npl_time_ms_to_ticks32(500));
+}
+
 int gapEvent(ble_gap_event *event, void *) {
     switch (event->type) {
         case BLE_GAP_EVENT_CONNECT:
@@ -86,18 +95,20 @@ int gapEvent(ble_gap_event *event, void *) {
             } else {
                 ESP_LOGW(kTag, "Connection failed, status=%d", event->connect.status);
                 connection.store(BLE_HS_CONN_HANDLE_NONE);
-                startAdvertising();
+                advertise();
             }
             break;
         case BLE_GAP_EVENT_DISCONNECT:
+            if (event->disconnect.conn.conn_handle != connection.load()) break;
             ESP_LOGW(kTag, "Phone disconnected, reason=%d", event->disconnect.reason);
             connection.store(BLE_HS_CONN_HANDLE_NONE);
             notifications.store(false);
             enqueueControl(BleEventKind::Disconnected);
-            startAdvertising();
+            advertise();
             break;
         case BLE_GAP_EVENT_SUBSCRIBE:
-            if (event->subscribe.attr_handle == rxValueHandle) {
+            if (event->subscribe.conn_handle == connection.load() &&
+                event->subscribe.attr_handle == rxValueHandle) {
                 notifications.store(event->subscribe.cur_notify != 0);
                 ESP_LOGI(kTag, "RX notifications %s", notifications.load() ? "enabled" : "disabled");
                 if (notifications.load()) enqueueControl(BleEventKind::NotificationsEnabled);
@@ -134,10 +145,19 @@ int startAdvertising() {
 void onSync() {
     const int result = ble_hs_id_infer_auto(0, &ownAddressType);
     if (result != 0) { ESP_LOGE(kTag, "Unable to infer BLE address type: %d", result); return; }
-    startAdvertising();
+    advertise();
+    vgate::onSync(ownAddressType);
 }
 
-void onReset(int reason) { ESP_LOGE(kTag, "NimBLE host reset, reason=%d", reason); }
+void onReset(int reason) {
+    ESP_LOGE(kTag, "NimBLE host reset, reason=%d", reason);
+    ble_npl_callout_stop(&advertisingRetry);
+    if (connection.exchange(BLE_HS_CONN_HANDLE_NONE) != BLE_HS_CONN_HANDLE_NONE) {
+        notifications.store(false);
+        enqueueControl(BleEventKind::Disconnected);
+    }
+    vgate::onReset();
+}
 
 void hostTask(void *) {
     nimble_port_run();
@@ -155,6 +175,10 @@ esp_err_t BleTransport::init() {
     eventQueue = xQueueCreate(16, sizeof(BleEvent));
     ESP_RETURN_ON_FALSE(eventQueue != nullptr, ESP_ERR_NO_MEM, kTag, "BLE event queue allocation failed");
     ESP_RETURN_ON_ERROR(nimble_port_init(), kTag, "NimBLE initialization failed");
+    ESP_RETURN_ON_FALSE(ble_npl_callout_init(&advertisingRetry, nimble_port_get_dflt_eventq(),
+                                            advertise, nullptr) == 0, ESP_ERR_NO_MEM,
+                        kTag, "Advertising retry timer allocation failed");
+    vgate::init();
     ble_svc_gap_init();
     ble_svc_gatt_init();
     int result = ble_gatts_count_cfg(services);

@@ -14,32 +14,46 @@ HudStateStore &HudStateStore::instance() {
 
 bool HudStateStore::init() {
     if (updates_ != nullptr) return true;
-    latest_ = xQueueCreate(1, sizeof(HudState));
-    if (latest_ == nullptr) {
-        ESP_LOGE(kTag, "Unable to allocate latest-state queue");
+    mutex_ = xSemaphoreCreateMutex();
+    if (mutex_ == nullptr) {
+        ESP_LOGE(kTag, "Unable to allocate HUD state mutex");
         return false;
     }
     updates_ = xQueueCreate(1, sizeof(HudState));
     if (updates_ == nullptr) {
         ESP_LOGE(kTag, "Unable to allocate state snapshot queue");
-        vQueueDelete(latest_);
-        latest_ = nullptr;
+        vSemaphoreDelete(mutex_);
+        mutex_ = nullptr;
         return false;
     }
-    HudState initial{};
-    xQueueOverwrite(latest_, &initial);
     return true;
 }
 
 void HudStateStore::publish(HudState state) {
-    state.localGeneration = generation_.fetch_add(1U, std::memory_order_relaxed) + 1U;
-    if (latest_ != nullptr) xQueueOverwrite(latest_, &state);
-    if (updates_ != nullptr) xQueueOverwrite(updates_, &state);
+    if (!mutex_) return;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    state.vehicle = latest_.vehicle;
+    state.localGeneration = latest_.localGeneration;
+    latest_ = state;
+    notify();
+    xSemaphoreGive(mutex_);
+}
+
+void HudStateStore::publishVehicle(const VehicleTelemetry &vehicle) {
+    if (!mutex_) return;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    if (!(latest_.vehicle == vehicle)) {
+        latest_.vehicle = vehicle;
+        notify();
+    }
+    xSemaphoreGive(mutex_);
 }
 
 HudState HudStateStore::snapshot() const {
-    HudState copy;
-    if (latest_ != nullptr) (void)xQueuePeek(latest_, &copy, portMAX_DELAY);
+    if (!mutex_) return {};
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const HudState copy = latest_;
+    xSemaphoreGive(mutex_);
     return copy;
 }
 
@@ -48,7 +62,15 @@ bool HudStateStore::receive(HudState &state, TickType_t timeout) const {
 }
 
 void HudStateStore::refresh() {
-    publish(snapshot());
+    if (!mutex_) return;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    notify();
+    xSemaphoreGive(mutex_);
+}
+
+void HudStateStore::notify() {
+    ++latest_.localGeneration;
+    xQueueOverwrite(updates_, &latest_);
 }
 
 }  // namespace waze_hud

@@ -139,6 +139,17 @@ struct LaneState {
     }
 };
 
+struct VehicleTelemetry {
+    bool connected{false}; // ELM327 has completed initialization.
+    int speedKmh{-1};
+    int batteryPercent{-1};
+
+    bool operator==(const VehicleTelemetry &other) const {
+        return connected == other.connected && speedKmh == other.speedKmh &&
+               batteryPercent == other.batteryPercent;
+    }
+};
+
 // Fixed-capacity snapshot copied across a length-one FreeRTOS queue. Optional
 // mock/future fields are represented by explicit presence flags and are never
 // populated by the HLP/1 decoder without a normative wire field.
@@ -147,6 +158,7 @@ struct HudState {
     bool signalStale{false};
     bool hasProducerState{false};
     bool navigationActive{false};
+    VehicleTelemetry vehicle{};
 
     int speedKmh{0};
     int speedLimitKmh{0};

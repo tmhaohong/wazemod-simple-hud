@@ -8,6 +8,8 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "bluetooth/ble_transport.cpp"
+        "bluetooth/vgate_client.cpp"
+        "vehicle/obd_response.cpp"
         "protocol/hlp_core.c"
         "protocol/hlp_protocol.cpp"
         "protocol/hlp_decoder.cpp"

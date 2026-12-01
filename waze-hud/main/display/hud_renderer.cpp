@@ -13,6 +13,38 @@
 namespace waze_hud {
 namespace {
 constexpr char kTag[] = "DISPLAY";
+constexpr auto kVehiclePanel = colors::rgb565(10, 23, 27);
+constexpr auto kVehicleDivider = colors::rgb565(43, 61, 66);
+
+void drawBattery(Canvas &canvas, int x, int y, int width, int height, int percent) {
+    const int terminal = width / 6;
+    const int body = width - terminal;
+    canvas.fillRect(x, y, body, height, colors::Muted);
+    canvas.fillRect(x + body, y + height / 3, terminal, height - 2 * (height / 3), colors::Muted);
+    canvas.fillRect(x + 1, y + 1, body - 2, height - 2, kVehiclePanel);
+    if (percent >= 0)
+        canvas.fillRect(x + 2, y + 2, (body - 4) * percent / 100, height - 4,
+                        percent < 20 ? colors::Amber : colors::Green);
+}
+
+void drawVehicleBattery(Canvas &canvas, const VehicleTelemetry &vehicle, int centerX, int y) {
+    if (!vehicle.connected || vehicle.batteryPercent < 0) return;
+    constexpr int panelWidth = 78;
+    constexpr int panelHeight = 22;
+    constexpr int iconWidth = 18;
+    constexpr int iconHeight = 10;
+    constexpr int gap = 6;
+    const auto &font = assets::kVehicleBatteryPercent;
+    char battery[8];
+    std::snprintf(battery, sizeof(battery), "%d%%", std::min(vehicle.batteryPercent, 100));
+    const int groupWidth = iconWidth + gap + canvas.fontTextWidth(battery, font);
+    const int iconX = centerX - groupWidth / 2;
+    canvas.fillRect(centerX - panelWidth / 2, y, panelWidth, panelHeight, kVehiclePanel);
+    drawBattery(canvas, iconX, y + (panelHeight - iconHeight) / 2,
+                iconWidth, iconHeight, vehicle.batteryPercent);
+    canvas.fontText(iconX + iconWidth + gap, y + (panelHeight - font.lineHeight) / 2,
+                    battery, font, colors::White);
+}
 
 AlertState primaryAlert(const HudState &state) {
     if (state.noPassingZone) {
@@ -37,9 +69,21 @@ bool isDualSpeedLimit(const HudState &state) {
     return state.hasMinimumSpeed && state.minimumSpeedKmh > 0 && state.speedLimitKmh > 0;
 }
 
+bool hasVehicleSpeed(const HudState &state) {
+    return state.vehicle.connected && state.vehicle.speedKmh >= 0;
+}
+
+int estimatedDashboardSpeedKmh(int obdSpeedKmh) {
+    // The EX2 cluster displayed 40 km/h at an OBD reading of 38 km/h.
+    // Use that ratio and round to the nearest whole km/h.
+    return (obdSpeedKmh * 40 + 19) / 38;
+}
+
 bool isOverspeed(const HudState &state, const DeviceSettings &settings) {
     if (state.speedLimitKmh <= 0) return false;
-    const int threshold = std::max(0, state.speedLimitKmh + static_cast<int>(settings.overspeedOffsetKmh));
+    const int threshold = hasVehicleSpeed(state)
+        ? state.speedLimitKmh
+        : std::max(0, state.speedLimitKmh + static_cast<int>(settings.overspeedOffsetKmh));
     return state.speedKmh > threshold;
 }
 
@@ -408,12 +452,17 @@ void HudRenderer::renderManeuverSide(Canvas &canvas, Maneuver maneuver, int exit
                     distanceStr, assets::kTextLarge, colors::White, textW + 10, false);
 }
 
-void HudRenderer::renderSpeedSide(Canvas &canvas, int speedKmh, bool overspeed, int centerX, int centerY) {
+void HudRenderer::renderSpeedSide(Canvas &canvas, int speedKmh, bool overspeed, int centerX, int centerY,
+                                  bool dualConnection) {
     char speedStr[12];
     std::snprintf(speedStr, sizeof(speedStr), "%d", std::clamp(speedKmh, 0, 999));
     const uint16_t color = overspeed ? colors::Red : colors::White;
-    canvas.fontText(centerX - 45, centerY - 26, speedStr, assets::kCurrentSpeed, color, 90, true);
-    canvas.fontText(centerX - 30, centerY + 18, "km/h", assets::kTextSmall, colors::Muted, 60, true);
+    const auto &font = dualConnection ? assets::kDualConnectionSpeed : assets::kCurrentSpeed;
+    const int width = dualConnection ? 92 : 90;
+    canvas.fontText(centerX - width / 2, centerY - (dualConnection ? 48 : 26),
+                    speedStr, font, color, width, true);
+    canvas.fontText(centerX - 30, centerY + (dualConnection ? 16 : 18),
+                    "km/h", assets::kTextSmall, colors::Muted, 60, true);
 }
 
 void HudRenderer::renderStreetText(Canvas &canvas, int slot, int x, int y, const char *text,
@@ -454,11 +503,43 @@ void HudRenderer::renderFreeDriving(Canvas &canvas, const HudState &state,
                          colors::Foreground, 304, true);
 }
 
+void HudRenderer::renderVehicleOnly(Canvas &canvas, const VehicleTelemetry &vehicle) {
+    const bool tall = layout::Height == 240;
+    const auto &speedFont = tall ? assets::kVehicleSpeed : assets::kNumberLarge;
+    const int speedY = tall ? 24 : 11;
+    const int unitY = tall ? 111 : 68;
+    const int panelY = tall ? 169 : 106;
+    char speed[8] = "--";
+    if (vehicle.speedKmh >= 0)
+        std::snprintf(speed, sizeof(speed), "%d", std::min(estimatedDashboardSpeedKmh(vehicle.speedKmh), 999));
+    canvas.fontText(20, speedY, speed, speedFont, colors::White, 280, true);
+    canvas.fontText(20, unitY, "km/h", assets::kTextLarge, colors::Muted, 280, true);
+
+    constexpr int width = 132;
+    constexpr int left = (layout::Width - width) / 2;
+    const int height = tall ? 55 : 52;
+    const int valueY = panelY + height / 2 - 19;
+    canvas.fillRect(left, panelY, width, height, kVehiclePanel);
+    canvas.line(left, panelY, left + width - 1, panelY, kVehicleDivider);
+
+    char battery[8] = "--%";
+    if (vehicle.batteryPercent >= 0)
+        std::snprintf(battery, sizeof(battery), "%u%%",
+                      static_cast<unsigned>(std::min(vehicle.batteryPercent, 100)));
+    const int batteryTextWidth = canvas.fontTextWidth(battery, assets::kStreetName);
+    const int batteryStart = (layout::Width - batteryTextWidth - 31) / 2;
+    drawBattery(canvas, batteryStart, valueY + 13, 23, 13, vehicle.batteryPercent);
+    canvas.fontText(batteryStart + 31, valueY, battery, assets::kStreetName,
+                    vehicle.batteryPercent >= 0 ? colors::White : colors::Muted);
+}
+
 void HudRenderer::renderDrivingSummary(Canvas &canvas, const HudState &state,
                                        const DeviceSettings &settings, int streetTop) {
     const int centerY = streetTop / 2;
     const uint16_t warningColor = colors::rgb565(255, 216, 104);
-    renderSpeedSide(canvas, state.speedKmh, isOverspeed(state, settings), 46, centerY);
+    renderSpeedSide(canvas, state.speedKmh, isOverspeed(state, settings), 46, centerY,
+                    state.vehicle.connected);
+    drawVehicleBattery(canvas, state.vehicle, 46, centerY + 34);
 
     // No heading: devote the center column to a large, readable limit sign.
     const int radius = std::min(62, streetTop / 2 - 8);
@@ -492,18 +573,20 @@ void HudRenderer::renderDrivingSummary(Canvas &canvas, const HudState &state,
     const bool compact = streetTop <= 112;
     const int rowTop = compact ? 2 : 10;
     const int rowHeight = (streetTop - 20) / 3;
-    for (std::size_t i = 0; i < std::min<std::size_t>(count, 3); ++i) {
-        const bool large = i == 0;
-        const auto *bitmap = alertBitmap(alerts[i], large);
+    for (std::size_t row = 0; row < std::min<std::size_t>(count, 3); ++row) {
+        const bool large = row == 0;
+        const auto &alert = alerts[row];
+        const auto *bitmap = alertBitmap(alert, large);
         const int width = bitmap ? bitmap->width : (large ? 44 : 26);
         const int height = bitmap ? bitmap->height : (large ? 44 : 26);
         const int heightForRow = compact ? (large ? 44 : 30) : rowHeight;
-        const int y = compact ? (i == 0 ? rowTop : rowTop + 44 + (i - 1) * 30) : rowTop + i * rowHeight;
-        drawAlertIcon(canvas, 228 + (44 - width) / 2, y + (heightForRow - height) / 2, alerts[i], large);
+        const int y = compact ? (row == 0 ? rowTop : rowTop + 44 + (row - 1) * 30)
+                              : rowTop + row * rowHeight;
+        drawAlertIcon(canvas, 228 + (44 - width) / 2, y + (heightForRow - height) / 2, alert, large);
         char distance[20];
-        if (alerts[i].distanceM < 0) std::snprintf(distance, sizeof(distance), "--");
-        else if (alerts[i].distanceM < 1000) std::snprintf(distance, sizeof(distance), "%d m", alerts[i].distanceM);
-        else std::snprintf(distance, sizeof(distance), "%.1f km", alerts[i].distanceM / 1000.0);
+        if (alert.distanceM < 0) std::snprintf(distance, sizeof(distance), "--");
+        else if (alert.distanceM < 1000) std::snprintf(distance, sizeof(distance), "%d m", alert.distanceM);
+        else std::snprintf(distance, sizeof(distance), "%.1f km", alert.distanceM / 1000.0);
         const auto &font = assets::kWarningDistance;
         canvas.fontText(276, y + (heightForRow - font.lineHeight) / 2,
                         distance, font, warningColor, 43, false);
@@ -638,13 +721,18 @@ void HudRenderer::renderOverspeedBorder() {
     }
 }
 
-void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
+void HudRenderer::render(const HudState &phoneState, const DeviceSettings &settings,
                          const SystemStatusSnapshot &systemStatus) {
-    const bool pulseWanted = state.connected && state.hasProducerState && !systemStatus.visible &&
-                             isOverspeed(state, settings);
+    HudState state = phoneState;
+    const bool hasWaze = state.connected && state.hasProducerState;
+    const bool vehicleOnly = state.vehicle.connected && !hasWaze;
+    if (hasVehicleSpeed(state))
+        state.speedKmh = estimatedDashboardSpeedKmh(state.vehicle.speedKmh);
+    const bool pulseWanted = hasWaze && !systemStatus.visible && isOverspeed(state, settings);
     const bool changed = firstFrame_ || marqueeActive_ || overspeedPulseActive_ || pulseWanted ||
         state.connected != previous_.connected ||
         state.hasProducerState != previous_.hasProducerState ||
+        !(state.vehicle == previous_.vehicle) ||
         state.speedKmh != previous_.speedKmh ||
         state.speedLimitKmh != previous_.speedLimitKmh ||
         state.hasMinimumSpeed != previous_.hasMinimumSpeed ||
@@ -704,8 +792,7 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
     canvas.setTranslation(settings.offsetX, settings.offsetY);
 
     // Preserve the previous vertical placement for utility screens.
-    if (layout::Height > 170 && (systemStatus.visible || !state.connected ||
-        !state.hasProducerState))
+    if (layout::Height > 170 && (systemStatus.visible || (!hasWaze && !vehicleOnly)))
         canvas.setTranslation(settings.offsetX, settings.offsetY + (layout::Height - 170) / 2);
 
     if (systemStatus.visible) {
@@ -714,8 +801,9 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
         return;
     }
 
-    if (!state.connected || !state.hasProducerState) {
-        renderWaiting(canvas);
+    if (!hasWaze) {
+        if (vehicleOnly) renderVehicleOnly(canvas, state.vehicle);
+        else renderWaiting(canvas);
         DisplayDriver::instance().drawRegion(layout::Full, buffer_);
         return;
     }
@@ -764,8 +852,12 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
             char speedStr[12];
             std::snprintf(speedStr, sizeof(speedStr), "%d", std::clamp(state.speedKmh, 0, 999));
             const uint16_t color = overspeed ? colors::Red : colors::White;
-            canvas.fontText(120, 58, speedStr, assets::kTextLarge, color, 80, true);
-            canvas.fontText(120, 92, "km/h", assets::kTextSmall, colors::Muted, 80, true);
+            if (state.vehicle.connected) {
+                renderSpeedSide(canvas, state.speedKmh, overspeed, 160, 85, true);
+            } else {
+                canvas.fontText(120, 58, speedStr, assets::kTextLarge, color, 80, true);
+                canvas.fontText(120, 92, "km/h", assets::kTextSmall, colors::Muted, 80, true);
+            }
         }
     } else {
         // Standard 2-Zone Mode (Case 1, Case 2, Cruising)
@@ -777,7 +869,7 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
             renderSpeedLimitSign(canvas, 236, 85, 66, state.speedLimitKmh);
         } else if (alertActive || maneuverActive) {
             // No speed limit sign, but left zone is occupied: right zone shows speed
-            renderSpeedSide(canvas, state.speedKmh, false, 240, 85);
+            renderSpeedSide(canvas, state.speedKmh, false, 240, 85, state.vehicle.connected);
         }
 
         // Left Zone: Priority: Alert -> Maneuver -> Current Speed
@@ -791,14 +883,15 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
         } else {
             // Cruising: No alert, no maneuver
             if (state.speedLimitKmh > 0) {
-                renderSpeedSide(canvas, state.speedKmh, overspeed, 80, 85);
+                renderSpeedSide(canvas, state.speedKmh, overspeed, 80, 85, state.vehicle.connected);
             } else {
                 // Neither speed limit nor alert: center the vehicle speed
-                renderSpeedSide(canvas, state.speedKmh, false, 160, 85);
+                renderSpeedSide(canvas, state.speedKmh, false, 160, 85, state.vehicle.connected);
             }
         }
     }
 
+    drawVehicleBattery(canvas, state.vehicle, 160, 8);
     renderOverspeedBorder();
     DisplayDriver::instance().drawRegion(layout::Full, buffer_);
 }

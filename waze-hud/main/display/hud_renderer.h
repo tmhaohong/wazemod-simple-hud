@@ -19,6 +19,7 @@ public:
 
 private:
     void renderWaiting(Canvas &canvas);
+    void renderVehicleOnly(Canvas &canvas, const VehicleTelemetry &vehicle);
     void renderOverspeedBorder();
     void renderFreeDriving(Canvas &canvas, const HudState &state, const DeviceSettings &settings);
     void renderDrivingSummary(Canvas &canvas, const HudState &state,
@@ -33,7 +34,8 @@ private:
     void renderMinSpeedSign(Canvas &canvas, int centerX, int centerY, int radius, int minSpeed);
     void renderAlertSide(Canvas &canvas, const AlertState &alert, int maxZoneWidth);
     void renderManeuverSide(Canvas &canvas, Maneuver maneuver, int exit, int distanceM, int maxZoneWidth);
-    void renderSpeedSide(Canvas &canvas, int speedKmh, bool overspeed, int centerX, int centerY);
+    void renderSpeedSide(Canvas &canvas, int speedKmh, bool overspeed, int centerX, int centerY,
+                         bool dualConnection);
 
     uint16_t *buffer_{nullptr};
     HudState previous_{};

@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory(prefix='wazehud-ui-') as directory:
 #include "display/display_driver.h"
 #include "display/colors.h"
 #include "protocol/hlp_decoder.h"
+#include "vehicle/obd_response.h"
 #include <cassert>
 #include <algorithm>
 #include <cstdlib>
@@ -369,6 +370,149 @@ int main(int argc, char **argv) {
     std::puts("PASS: overspeed border pulses in both modes, preserves content, honors threshold and stops immediately");
     s.navigationActive = false;
     renderer.render(s, settings, status);
+    HudState route{};
+    route.connected = route.hasProducerState = route.navigationActive = true;
+    route.speedKmh = 41;
+    route.speedLimitKmh = 60;
+    route.maneuver = Maneuver::Right;
+    route.maneuverDistanceM = 350;
+    route.lanes[0] = {5, 0};
+    route.lanes[1] = {1, 0};
+    route.lanes[2] = {32, 32};
+    route.laneCount = 3;
+    route.remainingMinutes = 8;
+    route.remainingMeters = 2300;
+    std::strcpy(route.currentStreet.data(), "Đường Nguyễn Huệ");
+    std::strcpy(route.nextStreet.data(), "Lê Lợi");
+    std::strcpy(route.eta.data(), "09:48");
+    route.nearestAlert = {AlertKind::SpeedCamera, 600};
+    renderer.render(route, settings, status);
+    const auto original = frame;
+    dump(argv[9]);
+    auto both = route;
+    both.vehicle = {true, 38, 76};
+    renderer.render(both, settings, status);
+    dump(argv[10]);
+    const auto dual = frame;
+    std::vector<uint16_t> speedPixels(layout::MaxRegionPixels);
+    Canvas speedCanvas(speedPixels.data(), layout::Width, layout::Height);
+    speedCanvas.fontText(0, 8, "40", assets::kDualConnectionSpeed, colors::White, 92, true);
+    for (int y = 8; y < 73; ++y)
+        for (int x = 0; x < 92; ++x)
+            assert(dual[y * 320 + x] == speedPixels[y * 320 + x]);
+    for (int y = 0; y < 240; ++y)
+        for (int x = 95; x < 320; ++x)
+            assert(frame[y * 320 + x] == original[y * 320 + x]);
+    both.speedKmh = 100; // GPS speed is ignored while the OBD reading is fresh.
+    renderer.render(both, settings, status);
+    assert(frame == dual && !renderer.animationActive());
+    auto freeDriving = both;
+    freeDriving.navigationActive = false;
+    renderer.render(freeDriving, settings, status);
+    dump(argv[12]);
+    constexpr int summaryShift = (170 - 112) / 2;
+    for (int y = 0; y < 112; ++y)
+        for (int x = 0; x < 92; ++x)
+            assert(frame[(y + summaryShift) * 320 + x] == dual[y * 320 + x]);
+    auto vehicleOnly = both;
+    vehicleOnly.connected = false;
+    renderer.render(vehicleOnly, settings, status);
+    const auto cluster = frame;
+    dump(argv[11]);
+    speedCanvas.clear(colors::Black);
+    speedCanvas.fontText(20, 24, "40", assets::kVehicleSpeed, colors::White, 280, true);
+    for (int y = 24; y < 104; ++y)
+        for (int x = 20; x < 300; ++x)
+            assert(cluster[y * 320 + x] == speedPixels[y * 320 + x]);
+    vehicleOnly.connected = true;
+    vehicleOnly.hasProducerState = false;
+    renderer.render(vehicleOnly, settings, status);
+    assert(frame == cluster);
+    vehicleOnly.vehicle = {true, -1, 76};
+    renderer.render(vehicleOnly, settings, status);
+    assert(frame != cluster && !renderer.animationActive());
+    both = route;
+    both.vehicle.connected = true; // Expired adapter speed falls back to GPS.
+    renderer.render(both, settings, status);
+    const auto dualGps = frame;
+    both.vehicle.speedKmh = 39;  // Corrected OBD speed equals the GPS reading of 41.
+    renderer.render(both, settings, status);
+    assert(frame == dualGps);
+    both.vehicle.speedKmh = 0; // A valid standstill is a reading, not a fallback.
+    renderer.render(both, settings, status);
+    assert(frame != dualGps);
+    both.vehicle.speedKmh = 61;
+    renderer.render(both, settings, status);
+    assert(renderer.animationActive());
+    renderer.render(route, settings, status);
+    assert(frame == original && !renderer.animationActive());
+    // The largest three-digit value and 100% battery fit their display areas.
+    std::vector<uint16_t> metricsPixels(layout::MaxRegionPixels);
+    Canvas metrics(metricsPixels.data(), layout::Width, layout::Height);
+    assert(metrics.fontTextWidth("444", assets::kDualConnectionSpeed) <= 92);
+    both.speedLimitKmh = 0;
+    both.vehicle = {true, 144, 100};
+    renderer.render(both, settings, status);
+    const auto fullBattery = frame;
+    both.vehicle.batteryPercent = 0;
+    renderer.render(both, settings, status);
+    assert(frame != fullBattery);
+    std::puts("PASS: OBD speed and battery match across driving modes, preserve route pixels and fall back to GPS");
+
+    // A valid Vgate reading triggers the local alert without the phone's over flag.
+    settings.overspeedOffsetKmh = 5;
+    for (bool navigation : {false, true}) {
+        auto overspeed = route;
+        overspeed.navigationActive = navigation;
+        overspeed.overSpeed = false;
+        overspeed.vehicle = {true, 58, 76}; // Corrected to 61, above the limit of 60.
+        renderer.render(overspeed, settings, status);
+        assert(renderer.animationActive() && frame[0] != colors::Black);
+        const auto aboveLimit = frame;
+        if (navigation) dump(argv[13]);
+
+        overspeed.vehicle.speedKmh = 57; // Corrected to 60, exactly at the limit.
+        overspeed.overSpeed = true;
+        renderer.render(overspeed, settings, status);
+        assert(!renderer.animationActive() && frame[0] == colors::Black);
+        for (int y = 8; y < 232; ++y)
+            for (int x = 95; x < 312; ++x)
+                assert(frame[y * 320 + x] == aboveLimit[y * 320 + x]);
+
+        overspeed.vehicle.speedKmh = 61;
+        overspeed.speedLimitKmh = 0;
+        renderer.render(overspeed, settings, status);
+        assert(!renderer.animationActive() && frame[0] == colors::Black);
+
+        overspeed.speedLimitKmh = 60;
+        overspeed.hasProducerState = false;
+        renderer.render(overspeed, settings, status);
+        assert(!renderer.animationActive() && frame[0] == colors::Black);
+
+        overspeed.hasProducerState = true;
+        overspeed.vehicle.speedKmh = -1;
+        overspeed.speedKmh = 67;
+        renderer.render(overspeed, settings, status);
+        assert(renderer.animationActive() && frame[0] != colors::Black);
+    }
+    std::puts("PASS: calibrated Vgate speed drives the HUD and overspeed alert, with GPS fallback");
+
+    constexpr VehicleQuery speed{VehicleSignal::Speed, 0x7e2, 0x7ea, 0xdf01, 0, 1, 250};
+    constexpr VehicleQuery battery{VehicleSignal::Battery, 0x7e2, 0x7ea, 0x4b36, 0, 2, 2000};
+    assert(elmCommandAccepted("ATSH7E2\r OK \r>"));
+    assert(!elmCommandAccepted("NOT OK\r>"));
+    assert(decodeVehicleValue("22DF01\r7EA 04 62 DF 01 30 00 00 00\r>", speed) == 48);
+    assert(decodeVehicleValue("7ea0462df0100\r>", speed) == 0);
+    assert(decodeVehicleValue("7EA05624b3602f8\r>", battery) == 76);
+    assert(decodeVehicleValue("7EA1009624B3602F8AA\r7EA21BBCCDD00000000\r>", battery) == 76);
+    assert(decodeVehicleValue("7EA1009624B3602F8AA\r7EA22BBCCDD00000000\r>", battery) == -1);
+    assert(decodeVehicleValue("7E80462DF0130\r>", speed) == -1);
+    assert(decodeVehicleValue("7EA0362DF0130\r>", speed) == -1);
+    assert(decodeVehicleValue("7EA037F2221\r>", speed) == -1);
+    assert(decodeVehicleValue("7EA0462DF02FF\r>", speed) == -1);
+    assert(decodeVehicleValue("7EA05624B3603E9\r>", battery) == -1);
+    assert(decodeVehicleValue("NO DATA\r>", speed) == -1);
+    std::puts("PASS: EX2 CAN/UDS decoder accepts valid frames and rejects wrong ECUs, DIDs, sequence and ranges");
     std::puts("PASS: navigation text, lanes/ETA/remaining-only redraws, no lanes, 12 lanes and mode switching");
     std::puts("PASS: distance ordering, native Large/Small icons, street/alert redraws, unknown/no-alert states");
 }
@@ -381,10 +525,15 @@ int main(int argc, char **argv) {
     subprocess.run(['c++', '-std=c++17', '-I' + str(tmp), '-I' + str(project / 'main'), '-I' + str(cjson),
                     str(tmp / 'check.cpp'), str(project / 'main/display/hud_renderer.cpp'),
                     str(project / 'main/display/bitmap_font.cpp'), str(project / 'main/assets/generated_assets.cpp'),
+                    str(project / 'main/vehicle/obd_response.cpp'),
                     str(project / 'main/protocol/hlp_decoder.cpp'), str(tmp / 'cjson.o'), str(tmp / 'hlp_core.o'),
                     '-o', str(tmp / 'check')], check=True)
-    subprocess.run([str(tmp / 'check'), str(tmp / 'frame.ppm'), str(tmp / 'navigation.ppm'), str(tmp / 'roundabout.ppm'), str(tmp / 'lane_reference.ppm'), str(tmp / 'right_lane.ppm'), str(tmp / 'two_lane_masks.ppm'), str(tmp / 'four_lanes_unknown.ppm'), str(tmp / 'two_lanes_unknown.ppm')], check=True)
-    for name in ('frame', 'navigation', 'roundabout', 'lane_reference', 'right_lane', 'two_lane_masks', 'four_lanes_unknown', 'two_lanes_unknown'):
+    names = ('frame', 'navigation', 'roundabout', 'lane_reference', 'right_lane',
+             'two_lane_masks', 'four_lanes_unknown', 'two_lanes_unknown',
+             'vgate_waze_only', 'vgate_navigation', 'vgate_vehicle_only', 'vgate_free_driving',
+             'vgate_overspeed')
+    subprocess.run([str(tmp / 'check'), *(str(tmp / (name + '.ppm')) for name in names)], check=True)
+    for name in names:
         rgb = (tmp / (name + '.ppm')).read_bytes().split(b'\n', 3)[3]
         def chunk(kind, data):
             return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
